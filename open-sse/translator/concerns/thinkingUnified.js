@@ -4,6 +4,7 @@
 
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { getThinkingLevels } from "../../providers/thinkingLevels.js";
+import { CODEX_PERSISTENT } from "../../providers/registry/codex.js";
 import { PROVIDERS } from "../../providers/index.js";
 import { LEVEL_TO_BUDGET, budgetToLevel, effortToBudget, effortToThinkingLevel } from "./thinking.js";
 
@@ -39,7 +40,7 @@ export function parseSuffix(model) {
   const raw = m[2].trim().toLowerCase();
   if (raw === "none" || raw === "off") return { cleanModel, override: { mode: "none" } };
   if (raw === "auto") return { cleanModel, override: { mode: "auto" } };
-  if (raw === "ultra") return { cleanModel, override: { mode: "level", level: raw } };
+  if (raw === "ultra" || raw === CODEX_PERSISTENT.level) return { cleanModel, override: { mode: "level", level: raw } };
   if (/^\d+$/.test(raw)) return { cleanModel, override: { mode: "budget", budget: Number(raw) } };
   if (LEVEL_TO_BUDGET[raw] !== undefined) return { cleanModel, override: { mode: "level", level: raw } };
   return { cleanModel, override: null };
@@ -127,23 +128,9 @@ function openAIThinkingDisplay(body) {
 
 const NATIVE_ONLY_FORMATS = new Set(["gemini-level", "gemini-budget", "claude-budget", "claude-adaptive", "kiro"]);
 
-// Formats whose applyFormat branch writes only fields the Anthropic Messages API
-// defines (thinking / output_config, or nothing at all). A Claude-wire body must
-// never carry the Chat-shaped reasoning_effort / enable_thinking / thinking_budget
-// / reasoning.
-const CLAUDE_WIRE_SAFE_FORMATS = new Set([
-  "claude-budget", "claude-adaptive", "minimax", "hunyuan", "kiro",
-]);
-
-// Providers whose model capabilities describe the Chat wire but which are pushed
-// onto a strict Anthropic Messages endpoint. opencode-go's /zen/go/v1/messages
-// answers 400 "reasoning_effort: requires a native Anthropic Messages target" to
-// the Chat-shaped thinking fields emitted for deepseek models. A transports[]
-// thinkingFormat declaration cannot express this: the same endpoint serves
-// claude-haiku-5-5 (needs thinking.type=adaptive, see capabilities.js) and
-// deepseek (needs the budget shape), and one transport-level string cannot cover
-// both. Keep the Claude-native shapes and downgrade everything else to budget.
-const CLAUDE_WIRE_BUDGET_ONLY_PROVIDERS = new Set(["opencode-go"]);
+// Self-hosted gateways (vLLM/SGLang) validate thinking.budget_tokens; first-party
+// DeepSeek ignores it. Only dynamic compat nodes opt into the passthrough.
+const isOpenAICompatibleNode = (provider) => String(provider || "").startsWith("openai-compatible-");
 
 function resolveFormat(targetFormat, model, provider) {
   if (targetFormat === "commandcode") return "commandcode";
@@ -158,15 +145,12 @@ function resolveFormat(targetFormat, model, provider) {
   const providerFmt = provider ? PROVIDERS[provider]?.thinkingFormat : null;
   if (providerFmt) return providerFmt;
   const caps = getCapabilitiesForModel(provider, model);
+  if (targetFormat === "antigravity") {
+    if (caps.thinkingFormat === "claude-adaptive") return "gemini-level";
+    if (caps.thinkingFormat === "claude-budget") return "gemini-budget";
+  }
   const isOpenAIWire = targetFormat === "openai" || targetFormat === "openai-responses";
   if (caps.thinkingFormat && !(isOpenAIWire && NATIVE_ONLY_FORMATS.has(caps.thinkingFormat))) {
-    if (
-      targetFormat === "claude" &&
-      CLAUDE_WIRE_BUDGET_ONLY_PROVIDERS.has(provider) &&
-      !CLAUDE_WIRE_SAFE_FORMATS.has(caps.thinkingFormat)
-    ) {
-      return FORMAT_TO_NATIVE.claude;
-    }
     return caps.thinkingFormat;
   }
   return FORMAT_TO_NATIVE[targetFormat] || "openai";
@@ -201,9 +185,15 @@ function normalizeOpenAILevel(level, supportedLevels) {
   return "xhigh";
 }
 
-function toGeminiThinkingLevel(cfg) {
-  const raw = cfg.mode === "auto" ? "high" : (toLevel(cfg) || "high");
-  return effortToThinkingLevel(raw);
+function toGeminiThinkingLevel(cfg, supportedLevels) {
+  const raw = (cfg.mode === "auto" ? "high" : (toLevel(cfg) || "high")).toLowerCase();
+  const level = raw === "ultra" ? "max" : raw;
+  if (supportedLevels?.length) {
+    if (supportedLevels.includes(level)) return level;
+    if (level === "max" && supportedLevels.includes("xhigh")) return "xhigh";
+    if ((level === "max" || level === "xhigh") && supportedLevels.includes("high")) return "high";
+  }
+  return effortToThinkingLevel(level);
 }
 
 function toKimiReasoningEffort(cfg) {
@@ -284,11 +274,22 @@ function stripAll(body) {
 }
 
 // Apply unified thinking config to body in the resolved provider-native format.
-function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "") {
+function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "", budgetPassthrough = false) {
   const none = cfg.mode === "none";
   const canDisable = caps.thinkingCanDisable !== false;
   // Model cannot disable thinking → clamp "none" to minimal effort instead.
-  const eff = none && !canDisable ? { mode: "level", level: "minimal" } : cfg;
+  let eff = none && !canDisable ? { mode: "level", level: "minimal" } : cfg;
+
+  // Some endpoints expose only a subset of the standard effort levels.
+  if (caps.thinkingLevels && supportedLevels?.length && eff.mode !== "none") {
+    const level = toLevel(eff);
+    if (!supportedLevels.includes(level)) {
+      let fallback = "high";
+      if (level === "minimal") fallback = "low";
+      if (level === "xhigh" || level === "max" || level === "ultra") fallback = supportedLevels.at(-1);
+      eff = { mode: "level", level: fallback };
+    }
+  }
 
   switch (fmt) {
     case "openai": {
@@ -338,7 +339,7 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "")
       break;
     }
     case "gemini-level": {
-      let level = none ? "minimal" : toGeminiThinkingLevel(eff);
+      let level = none ? "minimal" : toGeminiThinkingLevel(eff, supportedLevels);
       // Models without a "minimal" tier (Gemini 4) reject it with 400 — clamp to the lowest supported level.
       const lowest = supportedLevels?.find((l) => l !== "none");
       if (supportedLevels?.length && lowest && !supportedLevels.includes(level)) level = lowest;
@@ -380,7 +381,11 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "")
     }
     case "deepseek": {
       if (none && canDisable) { body.thinking = { type: "disabled" }; break; }
-      body.thinking = { type: "enabled" };
+      // Keep an explicit budget captured before translation/stripAll; strict
+      // DeepSeek-compatible hosts validate it when thinking is enabled.
+      body.thinking = budgetPassthrough && cfg.mode === "budget" && Number.isFinite(cfg.budget) && cfg.budget > 0
+        ? { type: "enabled", budget_tokens: cfg.budget }
+        : { type: "enabled" };
       // DeepSeek's own API collapses low/medium→high and xhigh/max→max, so the wire
       // stays on {high,max} for it. The declared levels win where they disagree:
       // zen's free deepseek-v4.1-flash publishes low|high|max and its upstream takes
@@ -448,8 +453,14 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, model = "")
         delete body.params.reasoning_effort;
         break;
       }
-      const level = toLevel(eff);
-      if (level) body.params.reasoning_effort = level;
+      const rawLevel = toLevel(eff);
+      const level = rawLevel === "auto" ? "high"
+        : rawLevel === "minimal" ? "low"
+        : rawLevel;
+      const validLevels = ["off", "low", "medium", "high", "xhigh", "max"];
+      if (level && validLevels.includes(level)) {
+        body.params.reasoning_effort = level;
+      }
       break;
     }
     default:
@@ -465,7 +476,6 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
   if (!body || typeof body !== "object") return body;
 
   const { cleanModel, override } = parseSuffix(model);
-  const cfg = override || intent || extractThinking(body);
   const caps = getCapabilitiesForModel(provider, cleanModel);
 
   // Model cannot reason → strip any stray thinking fields.
@@ -473,15 +483,20 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
     stripAll(body);
     return body;
   }
+  let cfg = override || intent || extractThinking(body);
   if (!cfg) return body;
 
-  const fmt = resolveFormat(targetFormat, cleanModel, provider);
   const supportedLevels = getThinkingLevels(provider, cleanModel);
+  if (override?.level === CODEX_PERSISTENT.level && !supportedLevels?.includes(override.level)) {
+    cfg = intent || extractThinking(body);
+    if (!cfg) return body;
+  }
+  const fmt = resolveFormat(targetFormat, cleanModel, provider);
   // Anthropic's `display` (summarized | omitted) decides whether thinking text
   // comes back at all; keep what the client asked for instead of resetting it.
   // An OpenAI-shaped client's ask arrives via the captured intent instead.
   const display = typeof body.thinking?.display === "string" ? body.thinking.display : intent?.display;
   stripAll(body);
-  applyFormat(fmt, body, cfg, caps, supportedLevels, display, cleanModel);
+  applyFormat(fmt, body, cfg, caps, supportedLevels, display, cleanModel, isOpenAICompatibleNode(provider));
   return body;
 }
